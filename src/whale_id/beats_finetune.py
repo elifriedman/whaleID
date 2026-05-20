@@ -1,0 +1,393 @@
+"""BEATs finetuning for whale call classification."""
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+from sklearn import metrics
+from torch.optim import Adam
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from beats.BEATs import BEATs, BEATsConfig
+
+from .beats_dataset import BEATsWhaleDataset
+from .train import get_git_hash
+
+
+class BEATsClassifier(nn.Module):
+    """BEATs backbone + binary classification head.
+
+    Args:
+        checkpoint_path: Path to BEATs pretrained .pt file.
+            File format: {'cfg': dict, 'model': state_dict}
+        freeze_backbone: If True, backbone weights are frozen
+            (requires_grad=False). Head is always trainable.
+
+    Forward:
+        Input:  waveform [B, 32000], float32, 16kHz
+        Output: logits [B, 1] (NOT probabilities; use sigmoid for inference)
+    """
+
+    def __init__(self, checkpoint_path: str | Path, freeze_backbone: bool = False):
+        super().__init__()
+        checkpoint_path = Path(checkpoint_path)
+        ckpt = torch.load(checkpoint_path, weights_only=False, map_location="cpu")
+        cfg = BEATsConfig(ckpt["cfg"])
+        cfg.finetuned_model = False
+
+        self.backbone = BEATs(cfg)
+        self.backbone.load_state_dict(ckpt["model"])
+
+        if freeze_backbone:
+            for p in self.backbone.parameters():
+                p.requires_grad_(False)
+
+        self.freeze_backbone = freeze_backbone
+        self.head = nn.Linear(cfg.encoder_embed_dim, 1)
+
+    def forward(self, waveform: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            waveform: [B, 32000] float32 tensor at 16kHz
+        Returns:
+            logits: [B, 1]
+        """
+        if self.freeze_backbone:
+            self.backbone.eval()
+            with torch.no_grad():
+                x, _ = self.backbone.extract_features(waveform, padding_mask=None)
+        else:
+            x, _ = self.backbone.extract_features(waveform, padding_mask=None)
+        pooled = x.mean(dim=1)
+        return self.head(pooled)
+
+
+def build_beats_dataloaders(
+    data_dir: str | Path,
+    batch_size: int,
+    workers: int,
+) -> tuple[DataLoader, DataLoader, float]:
+    """Build BEATs-compatible DataLoaders from data_dir/{train,val}2/*.aif."""
+    train_ds = BEATsWhaleDataset(data_dir=data_dir, split="train")
+    val_ds = BEATsWhaleDataset(data_dir=data_dir, split="val")
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=workers,
+        pin_memory=True,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=workers,
+        pin_memory=True,
+    )
+    return train_loader, val_loader, train_ds.pos_weight
+
+
+def train_beats(
+    checkpoint_path: str | Path,
+    data_dir: str | Path,
+    *,
+    freeze_backbone: bool = False,
+    epochs: int = 20,
+    batch_size: int = 16,
+    lr_head: float = 1e-3,
+    lr_backbone: float = 1e-5,
+    checkpoint_dir: str = "checkpoints/beats",
+    no_wandb: bool = False,
+    workers: int = 4,
+) -> None:
+    """Full training loop for BEATsClassifier.
+
+    Optimizer uses differential learning rates:
+      - backbone params: lr_backbone (only used when freeze_backbone=False)
+      - head params: lr_head
+
+    Saves checkpoints when val AUC improves.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    model = BEATsClassifier(checkpoint_path, freeze_backbone=freeze_backbone).to(device)
+
+    if freeze_backbone:
+        optimizer = Adam(model.head.parameters(), lr=lr_head)
+    else:
+        optimizer = Adam(
+            [
+                {"params": model.backbone.parameters(), "lr": lr_backbone},
+                {"params": model.head.parameters(), "lr": lr_head},
+            ]
+        )
+
+    train_loader, val_loader, pos_weight = build_beats_dataloaders(data_dir, batch_size, workers)
+    criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight).to(device))
+
+    wandb_run = None
+    if not no_wandb:
+        try:
+            import wandb
+
+            wandb_run = wandb.init(
+                project="whale-id",
+                config={
+                    "model": "beats",
+                    "checkpoint_path": checkpoint_path,
+                    "freeze_backbone": freeze_backbone,
+                    "epochs": epochs,
+                    "batch_size": batch_size,
+                    "lr_head": lr_head,
+                    "lr_backbone": lr_backbone,
+                    "pos_weight": pos_weight,
+                    "git_hash": get_git_hash(),
+                    "device": str(device),
+                },
+            )
+        except ImportError:
+            pass
+
+    best_auc = 0.0
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        total_loss, total_n = 0.0, 0
+        for waveforms, ys in (pbar := tqdm(train_loader, desc="training steps")):
+            waveforms, ys = waveforms.to(device), ys.to(device)
+            optimizer.zero_grad()
+            logits = model(waveforms).squeeze(1)
+            loss = criterion(logits, ys)
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item() * len(ys)
+
+            total_n += len(ys)
+            pbar.set_description(f"training steps: loss {loss:.3f} avg: {total_loss/total_n:.3f}")
+        train_loss = total_loss / total_n
+
+        model.eval()
+        all_logits, all_labels = [], []
+        with torch.no_grad():
+            for waveforms, ys in tqdm(val_loader, desc="val steps"):
+                waveforms = waveforms.to(device)
+                logits = model(waveforms).squeeze(1)
+                all_logits.append(logits.cpu().numpy())
+                all_labels.append(ys.numpy())
+        logits_np = np.concatenate(all_logits)
+        labels_np = np.concatenate(all_labels)
+        mask = labels_np >= 0
+        preds = 1.0 / (1.0 + np.exp(-logits_np))
+        fpr, tpr, _ = metrics.roc_curve(labels_np[mask], preds[mask], pos_label=1)
+        val_auc = metrics.auc(fpr, tpr)
+
+        print(f"Epoch {epoch:3d} | loss: {train_loss:.4f} | val AUC: {val_auc:.4f}")
+
+        if wandb_run:
+            wandb_run.log({"epoch": epoch, "train_loss": train_loss, "val_auc": val_auc})
+
+        if val_auc > best_auc:
+            best_auc = val_auc
+            ckpt_dir = Path(checkpoint_dir)
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "auc": val_auc,
+                    "freeze_backbone": freeze_backbone,
+                },
+                ckpt_dir / f"beats_epoch_{epoch:03d}.pt",
+            )
+
+    if wandb_run:
+        wandb_run.summary["best_val_auc"] = best_auc
+        wandb_run.finish()
+
+
+def overfit_test(
+    checkpoint_path: str | Path,
+    data_dir: str | Path,
+    *,
+    n_epochs: int = 200,
+    lr: float = 1e-2,
+    target_loss: float = 0.01,
+) -> bool:
+    """Verify implementation by overfitting 4 examples (2 pos + 2 neg).
+
+    Uses frozen backbone for speed and determinism. Passes if loss drops
+    below target_loss within n_epochs.
+
+    Returns:
+        True if overfit succeeded, False otherwise.
+    """
+    data_dir = Path(data_dir)
+    pos_files = sorted((data_dir / "train2").glob("*_1.aif"))[:2]
+    neg_files = sorted((data_dir / "train2").glob("*_0.aif"))[:2]
+    files = pos_files + neg_files
+
+    if len(pos_files) < 2 or len(neg_files) < 2:
+        raise ValueError(f"Need >=2 pos and >=2 neg files in {data_dir}/train2/")
+
+    print("Overfit test files:")
+    for f in files:
+        print(f"  {f.name}")
+
+    dataset = BEATsWhaleDataset(files=files)
+    loader = DataLoader(dataset, batch_size=4, shuffle=False, num_workers=0)
+
+    model = BEATsClassifier(checkpoint_path, freeze_backbone=True)
+    model.train()
+
+    optimizer = Adam(model.head.parameters(), lr=lr)
+    criterion = nn.BCEWithLogitsLoss()
+
+    device = torch.device("cpu")
+    model = model.to(device)
+
+    waveforms, labels = next(iter(loader))
+    waveforms, labels = waveforms.to(device), labels.to(device)
+
+    for epoch in range(1, n_epochs + 1):
+        optimizer.zero_grad()
+        logits = model(waveforms).squeeze(1)
+        loss = criterion(logits, labels)
+        loss.backward()
+        optimizer.step()
+
+        if epoch % 25 == 0 or loss.item() < target_loss:
+            probs = torch.sigmoid(logits.detach())
+            prob_strs = ", ".join(f"{p:.3f}" for p in probs.tolist())
+            print(f"  Epoch {epoch:4d} | loss={loss.item():.5f} | probs=[{prob_strs}]")
+
+        if loss.item() < target_loss:
+            print(f"PASSED: Overfit test converged at epoch {epoch}")
+            return True
+
+    print(f"FAILED: Loss {loss.item():.5f} > target {target_loss} after {n_epochs} epochs")
+    return False
+
+
+if __name__ == "__main__":
+    import argparse
+
+    import yaml
+
+    parser = argparse.ArgumentParser(description="BEATs training and testing")
+    parser.add_argument(
+        "--config",
+        type=str,
+        help="Path to YAML config file",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        default=None,
+        help="Path to BEATs pretrained checkpoint",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="Root data directory",
+    )
+    parser.add_argument(
+        "--freeze-backbone",
+        action="store_true",
+        help="Freeze BEATs backbone weights",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=None,
+        help="Number of training epochs",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Batch size for training",
+    )
+    parser.add_argument(
+        "--lr-head",
+        type=float,
+        default=None,
+        help="Learning rate for classification head",
+    )
+    parser.add_argument(
+        "--lr-backbone",
+        type=float,
+        default=None,
+        help="Learning rate for BEATs backbone",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        default=None,
+        help="Directory to save model checkpoints",
+    )
+    parser.add_argument(
+        "--no-wandb",
+        action="store_true",
+        help="Disable W&B logging",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Number of data loading workers",
+    )
+    parser.add_argument(
+        "--overfit",
+        action="store_true",
+        help="Run overfit test instead of training",
+    )
+    args = parser.parse_args()
+
+    defaults = {
+        "checkpoint_path": "models/BEATs_iter3_plus_AS2M.pt",
+        "data_dir": "data",
+        "freeze_backbone": True,
+        "epochs": 20,
+        "batch_size": 16,
+        "lr_head": 1e-3,
+        "lr_backbone": 1e-5,
+        "checkpoint_dir": "checkpoints/beats",
+        "no_wandb": False,
+        "workers": 4,
+    }
+
+    config_dict = {}
+    if args.config:
+        with open(args.config) as f:
+            config_dict = yaml.safe_load(f) or {}
+
+    checkpoint_path = args.checkpoint or config_dict.get("checkpoint_path", defaults["checkpoint_path"])
+    data_dir = args.data_dir or config_dict.get("data_dir", defaults["data_dir"])
+    freeze_backbone = args.freeze_backbone or config_dict.get("freeze_backbone", defaults["freeze_backbone"])
+    epochs = args.epochs or config_dict.get("epochs", defaults["epochs"])
+    batch_size = args.batch_size or config_dict.get("batch_size", defaults["batch_size"])
+    lr_head = args.lr_head or config_dict.get("lr_head", defaults["lr_head"])
+    lr_backbone = args.lr_backbone or config_dict.get("lr_backbone", defaults["lr_backbone"])
+    checkpoint_dir = args.checkpoint_dir or config_dict.get("checkpoint_dir", defaults["checkpoint_dir"])
+    no_wandb = args.no_wandb or config_dict.get("no_wandb", defaults["no_wandb"])
+    workers = args.workers or config_dict.get("workers", defaults["workers"])
+
+    if args.overfit:
+        success = overfit_test(checkpoint_path, data_dir)
+        raise SystemExit(0 if success else 1)
+    else:
+        train_beats(
+            checkpoint_path=checkpoint_path,
+            data_dir=data_dir,
+            freeze_backbone=freeze_backbone,
+            epochs=epochs,
+            batch_size=batch_size,
+            lr_head=lr_head,
+            lr_backbone=lr_backbone,
+            checkpoint_dir=checkpoint_dir,
+            no_wandb=no_wandb,
+            workers=workers,
+        )

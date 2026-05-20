@@ -1,0 +1,92 @@
+"""PyTorch dataset for BEATs-based whale call classification."""
+
+from pathlib import Path
+from typing import Optional, Sequence
+
+import librosa
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from .preprocess import parse_label
+
+
+TARGET_SR = 16000
+TARGET_SAMPLES = 32000  # 2 seconds at 16kHz
+
+
+class BEATsWhaleDataset(Dataset):
+    """Dataset returning fixed-length 16kHz waveforms for BEATs.
+
+    Each item is a (waveform[32000], label) pair. Audio is resampled
+    from native 2kHz to 16kHz. Clips shorter than 2s are zero-padded
+    on the right; clips longer are truncated from the right.
+
+    Args:
+        data_dir: Root data directory with {split}2/ subdirectories.
+        split: One of "train", "val", "test".
+        files: Optional explicit list of Path objects. When provided,
+               data_dir and split are ignored (used for overfit tests).
+    """
+
+    def __init__(
+        self,
+        data_dir: Optional[Path | str] = None,
+        split: Optional[str] = None,
+        files: Optional[Sequence[Path]] = None,
+    ):
+        if files is not None:
+            self.audio_files = [Path(f) for f in files]
+        else:
+            if data_dir is None or split is None:
+                raise ValueError("Either files or (data_dir, split) must be provided")
+            audio_dir = Path(data_dir) / f"{split}2"
+            if not audio_dir.exists():
+                raise ValueError(f"Audio directory not found: {audio_dir}")
+            self.audio_files = sorted(audio_dir.glob("*.aif"))
+            if not self.audio_files:
+                raise ValueError(f"No .aif files found in {audio_dir}")
+
+        self.labels = [parse_label(f) for f in self.audio_files]
+
+        labeled = [l for l in self.labels if l is not None]
+        self.n_positive = sum(1 for l in labeled if l == 1)
+        self.n_negative = sum(1 for l in labeled if l == 0)
+
+    def __len__(self) -> int:
+        return len(self.audio_files)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Load and return (waveform[32000], label) pair."""
+        audio_path = self.audio_files[idx]
+        label = self.labels[idx]
+
+        audio, sr = librosa.load(audio_path, sr=None, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio[:, 0]
+
+        # Resample to 16kHz
+        if sr != TARGET_SR:
+            audio = librosa.resample(audio, orig_sr=sr, target_sr=TARGET_SR)
+
+        # Pad or truncate to exactly TARGET_SAMPLES
+        if len(audio) < TARGET_SAMPLES:
+            audio = np.pad(audio, (0, TARGET_SAMPLES - len(audio)))
+        else:
+            audio = audio[:TARGET_SAMPLES]
+
+        waveform = torch.from_numpy(audio)  # [32000], float32
+
+        if label is None:
+            label_tensor = torch.tensor(-1.0, dtype=torch.float32)
+        else:
+            label_tensor = torch.tensor(float(label), dtype=torch.float32)
+
+        return waveform, label_tensor
+
+    @property
+    def pos_weight(self) -> float:
+        """n_negative / n_positive for BCEWithLogitsLoss pos_weight."""
+        if self.n_positive == 0:
+            return 1.0
+        return float(self.n_negative) / float(self.n_positive)
