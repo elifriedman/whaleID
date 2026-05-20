@@ -1,0 +1,17 @@
+[project]
+name = "whale-id"
+version = "0.1.0"
+description = "Pipeline for training and evaluating models on the Right Whale Call dataset"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "librosa>=0.11.0",
+    "numpy>=2.4.4",
+    "pytest>=9.0.3",
+    "pyyaml>=6.0",
+    "scikit-learn>=1.4.0",
+    "soundfile>=0.13.1",
+    "torch>=2.12.0",
+    "torchaudio>=2.11.0",
+    "wandb>=0.16.0",
+]
