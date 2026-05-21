@@ -134,7 +134,7 @@ def train_beats(
         try:
             import wandb
 
-            wandb_run = wandb.init(
+            wandb_run: wandb.Run | None = wandb.init(
                 project="whale-id",
                 config={
                     "model": "beats",
@@ -182,13 +182,41 @@ def train_beats(
         labels_np = np.concatenate(all_labels)
         mask = labels_np >= 0
         preds = 1.0 / (1.0 + np.exp(-logits_np))
+
+        # ROC AUC
         fpr, tpr, _ = metrics.roc_curve(labels_np[mask], preds[mask], pos_label=1)
         val_auc = metrics.auc(fpr, tpr)
 
-        print(f"Epoch {epoch:3d} | loss: {train_loss:.4f} | val AUC: {val_auc:.4f}")
+        # PR AUC
+        precision_curve, recall_curve, _ = metrics.precision_recall_curve(labels_np[mask], preds[mask], pos_label=1)
+        pr_auc = metrics.auc(recall_curve, precision_curve)
+
+        # Binary predictions (threshold=0.5)
+        binary_preds = (preds >= 0.5).astype(int)
+
+        # Precision, Recall
+        val_precision = metrics.precision_score(labels_np[mask], binary_preds[mask], zero_division=0)
+        val_recall = metrics.recall_score(labels_np[mask], binary_preds[mask], zero_division=0)
+
+        # Confusion matrix (unnormalized)
+        cm = metrics.confusion_matrix(labels_np[mask], binary_preds[mask])
+
+        print(f"Epoch {epoch:3d} | loss: {train_loss:.4f} | val AUC: {val_auc:.4f} | PR AUC: {pr_auc:.4f} | Precision: {val_precision:.4f} | Recall: {val_recall:.4f}")
 
         if wandb_run:
-            wandb_run.log({"epoch": epoch, "train_loss": train_loss, "val_auc": val_auc})
+            import wandb
+            preds_format = np.stack([preds, 1-preds], axis=1)
+            confusion_plot = wandb.plot.confusion_matrix(probs=preds_format, y_true=labels_np, class_names=["background", "whale"], title="Val Confusion Matrix")
+            wandb_run.log({
+                "epoch": epoch,
+                "train_loss": train_loss,
+                "val_auc": val_auc,
+                "val_pr_auc": pr_auc,
+                "val_precision": val_precision,
+                "val_recall": val_recall,
+                "val_confusion_matrix": cm.tolist(),
+                "val_confusion_plot": confusion_plot,
+            })
 
         if val_auc > best_auc:
             best_auc = val_auc
