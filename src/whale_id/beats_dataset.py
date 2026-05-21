@@ -34,7 +34,7 @@ class BEATsWhaleDataset(Dataset):
         data_dir: Optional[Path | str] = None,
         split: Optional[str] = None,
         files: Optional[Sequence[Path]] = None,
-        sr: Optional[int] = 16000
+        sr: int = 16000
     ):
         if files is not None:
             self.audio_files = [Path(f) for f in files]

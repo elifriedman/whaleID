@@ -409,6 +409,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--sample-rate",
         default=None,
+        type=int,
         help="Desired sample rate",
     )
     args = parser.parse_args()
