@@ -243,6 +243,9 @@ def train_beats(
         if val_auc > best_auc:
             best_auc = val_auc
             ckpt_dir = Path(checkpoint_dir)
+            checkpoint_name = f"beats_epoch_{epoch:03d}.pt"
+            if wandb_run:
+                checkpoint_name = f"{wandb_run.name}_{checkpoint_name}.pt"
             ckpt_dir.mkdir(parents=True, exist_ok=True)
             torch.save(
                 {
@@ -252,7 +255,7 @@ def train_beats(
                     "auc": val_auc,
                     "freeze_backbone": freeze_backbone,
                 },
-                ckpt_dir / f"beats_epoch_{epoch:03d}.pt",
+                ckpt_dir / checkpoint_name,
             )
 
     if wandb_run:
