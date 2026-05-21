@@ -227,7 +227,7 @@ def train_beats(
 
         if wandb_run:
             import wandb
-            preds_format = np.stack([preds, 1-preds], axis=1)
+            preds_format = np.stack([1 - preds, preds], axis=1)
             confusion_plot = wandb.plot.confusion_matrix(probs=preds_format, y_true=labels_np, class_names=["background", "whale"], title="Val Confusion Matrix")
             wandb_run.log({
                 "epoch": epoch,
