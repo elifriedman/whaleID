@@ -349,7 +349,7 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--freeze-backbone",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="Freeze BEATs backbone weights",
     )
     parser.add_argument(
