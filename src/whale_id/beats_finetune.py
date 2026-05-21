@@ -240,8 +240,8 @@ def train_beats(
                 "val_confusion_plot": confusion_plot,
             })
 
-        if val_auc > best_auc:
-            best_auc = val_auc
+        if pr_auc > best_auc:
+            best_auc = pr_auc
             ckpt_dir = Path(checkpoint_dir)
             checkpoint_name = f"beats_epoch_{epoch:03d}.pt"
             if wandb_run:
