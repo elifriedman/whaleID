@@ -72,7 +72,7 @@ class BEATsWhaleDataset(Dataset):
             audio = librosa.resample(audio, orig_sr=sr, target_sr=self.sample_rate)
 
         # Pad or truncate to exactly TARGET_SAMPLES
-        TARGET_SAMPLES = 32000 if self.sample_rate = 16000 else sr
+        TARGET_SAMPLES = 32000 if self.sample_rate == 16000 else int(sr)
         if len(audio) < TARGET_SAMPLES:
             audio = np.pad(audio, (0, TARGET_SAMPLES - len(audio)))
         else:
