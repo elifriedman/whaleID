@@ -14,7 +14,7 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from beats.BEATs import BEATs, BEATsConfig
 
-from .beats_dataset import BEATsWhaleDataset
+from .beats_dataset import BEATsWhaleDataset, BalancedBEATsWhaleDataset
 from .train import get_git_hash
 
 
@@ -70,14 +70,31 @@ def build_beats_dataloaders(
     data_dir: str | Path,
     batch_size: int,
     workers: int,
+    balanced_negative: bool = False,
 ) -> tuple[DataLoader, DataLoader, float]:
-    """Build BEATs-compatible DataLoaders from data_dir/{train,val}2/*.aif."""
-    train_ds = BEATsWhaleDataset(data_dir=data_dir, split="train")
+    """Build BEATs-compatible DataLoaders from data_dir/{train,val}2/*.aif.
+
+    Args:
+        data_dir: Root data directory
+        batch_size: Batch size for training
+        workers: Number of data loading workers
+        balanced_negative: If True, use balanced sampling with re-randomized
+            negatives each epoch (shuffle=False, uses dataset's resample_negatives)
+    """
+    if balanced_negative:
+        train_ds = BalancedBEATsWhaleDataset(data_dir=data_dir, split="train")
+        train_shuffle = False
+        pos_weight = 1.0
+    else:
+        train_ds = BEATsWhaleDataset(data_dir=data_dir, split="train")
+        train_shuffle = True
+        pos_weight = train_ds.pos_weight
+
     val_ds = BEATsWhaleDataset(data_dir=data_dir, split="val")
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=train_shuffle,
         num_workers=workers,
         pin_memory=True,
     )
@@ -88,7 +105,7 @@ def build_beats_dataloaders(
         num_workers=workers,
         pin_memory=True,
     )
-    return train_loader, val_loader, train_ds.pos_weight
+    return train_loader, val_loader, pos_weight
 
 
 def train_beats(
@@ -103,6 +120,7 @@ def train_beats(
     checkpoint_dir: str = "checkpoints/beats",
     no_wandb: bool = False,
     workers: int = 4,
+    balanced_negative: bool = False,
 ) -> None:
     """Full training loop for BEATsClassifier.
 
@@ -126,7 +144,7 @@ def train_beats(
             ]
         )
 
-    train_loader, val_loader, pos_weight = build_beats_dataloaders(data_dir, batch_size, workers)
+    train_loader, val_loader, pos_weight = build_beats_dataloaders(data_dir, batch_size, workers, balanced_negative=balanced_negative)
     criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight).to(device))
 
     wandb_run = None
@@ -145,6 +163,7 @@ def train_beats(
                     "lr_head": lr_head,
                     "lr_backbone": lr_backbone,
                     "pos_weight": pos_weight,
+                    "balanced_negative": balanced_negative,
                     "git_hash": get_git_hash(),
                     "device": str(device),
                 },
@@ -155,6 +174,9 @@ def train_beats(
     best_auc = 0.0
 
     for epoch in range(1, epochs + 1):
+        if balanced_negative:
+            train_loader.dataset.resample_negatives(epoch)
+
         model.train()
         total_loss, total_n = 0.0, 0
         for waveforms, ys in (pbar := tqdm(train_loader, desc="training steps")):
@@ -372,6 +394,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Run overfit test instead of training",
     )
+    parser.add_argument(
+        "--balanced-negative",
+        action="store_true",
+        help="Use balanced sampling with re-randomized negatives each epoch",
+    )
     args = parser.parse_args()
 
     defaults = {
@@ -385,6 +412,7 @@ if __name__ == "__main__":
         "checkpoint_dir": "checkpoints/beats",
         "no_wandb": False,
         "workers": 4,
+        "balanced_negative": False,
     }
 
     config_dict = {}
@@ -402,6 +430,7 @@ if __name__ == "__main__":
     checkpoint_dir = args.checkpoint_dir or config_dict.get("checkpoint_dir", defaults["checkpoint_dir"])
     no_wandb = args.no_wandb or config_dict.get("no_wandb", defaults["no_wandb"])
     workers = args.workers or config_dict.get("workers", defaults["workers"])
+    balanced_negative = args.balanced_negative or config_dict.get("balanced_negative", defaults["balanced_negative"])
 
     if args.overfit:
         success = overfit_test(checkpoint_path, data_dir)
@@ -418,4 +447,5 @@ if __name__ == "__main__":
             checkpoint_dir=checkpoint_dir,
             no_wandb=no_wandb,
             workers=workers,
+            balanced_negative=balanced_negative,
         )
