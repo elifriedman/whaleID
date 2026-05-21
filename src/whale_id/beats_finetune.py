@@ -382,9 +382,10 @@ if __name__ == "__main__":
         help="Directory to save model checkpoints",
     )
     parser.add_argument(
-        "--no-wandb",
-        action="store_true",
-        help="Disable W&B logging",
+        "--wandb",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable W&B logging (use --no-wandb to disable)",
     )
     parser.add_argument(
         "--workers",
@@ -399,7 +400,8 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--balanced-negative",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Use balanced sampling with re-randomized negatives each epoch",
     )
     args = parser.parse_args()
@@ -413,7 +415,7 @@ if __name__ == "__main__":
         "lr_head": 1e-3,
         "lr_backbone": 1e-5,
         "checkpoint_dir": "checkpoints/beats",
-        "no_wandb": False,
+        "wandb": True,
         "workers": 4,
         "balanced_negative": False,
     }
@@ -423,17 +425,24 @@ if __name__ == "__main__":
         with open(args.config) as f:
             config_dict = yaml.safe_load(f) or {}
 
-    checkpoint_path = args.checkpoint or config_dict.get("checkpoint_path", defaults["checkpoint_path"])
-    data_dir = args.data_dir or config_dict.get("data_dir", defaults["data_dir"])
-    freeze_backbone = args.freeze_backbone or config_dict.get("freeze_backbone", defaults["freeze_backbone"])
-    epochs = args.epochs or config_dict.get("epochs", defaults["epochs"])
-    batch_size = args.batch_size or config_dict.get("batch_size", defaults["batch_size"])
-    lr_head = args.lr_head or config_dict.get("lr_head", defaults["lr_head"])
-    lr_backbone = args.lr_backbone or config_dict.get("lr_backbone", defaults["lr_backbone"])
-    checkpoint_dir = args.checkpoint_dir or config_dict.get("checkpoint_dir", defaults["checkpoint_dir"])
-    no_wandb = args.no_wandb or config_dict.get("no_wandb", defaults["no_wandb"])
-    workers = args.workers or config_dict.get("workers", defaults["workers"])
-    balanced_negative = args.balanced_negative or config_dict.get("balanced_negative", defaults["balanced_negative"])
+    def pick(cli_val, key):
+        if cli_val is not None:
+            return cli_val
+        if key in config_dict:
+            return config_dict[key]
+        return defaults[key]
+
+    checkpoint_path = pick(args.checkpoint, "checkpoint_path")
+    data_dir = pick(args.data_dir, "data_dir")
+    freeze_backbone = pick(args.freeze_backbone, "freeze_backbone")
+    epochs = pick(args.epochs, "epochs")
+    batch_size = pick(args.batch_size, "batch_size")
+    lr_head = pick(args.lr_head, "lr_head")
+    lr_backbone = pick(args.lr_backbone, "lr_backbone")
+    checkpoint_dir = pick(args.checkpoint_dir, "checkpoint_dir")
+    wandb_enabled = pick(args.wandb, "wandb")
+    workers = pick(args.workers, "workers")
+    balanced_negative = pick(args.balanced_negative, "balanced_negative")
 
     if args.overfit:
         success = overfit_test(checkpoint_path, data_dir)
@@ -448,7 +457,7 @@ if __name__ == "__main__":
             lr_head=lr_head,
             lr_backbone=lr_backbone,
             checkpoint_dir=checkpoint_dir,
-            no_wandb=no_wandb,
+            no_wandb=not wandb_enabled,
             workers=workers,
             balanced_negative=balanced_negative,
         )
