@@ -71,6 +71,7 @@ def build_beats_dataloaders(
     batch_size: int,
     workers: int,
     balanced_negative: bool = False,
+    sample_rate: int = 16000,
 ) -> tuple[DataLoader, DataLoader, float]:
     """Build BEATs-compatible DataLoaders from data_dir/{train,val}2/*.aif.
 
@@ -82,15 +83,15 @@ def build_beats_dataloaders(
             negatives each epoch (shuffle=False, uses dataset's resample_negatives)
     """
     if balanced_negative:
-        train_ds = BalancedBEATsWhaleDataset(data_dir=data_dir, split="train")
+        train_ds = BalancedBEATsWhaleDataset(data_dir=data_dir, split="train", sr=sample_rate)
         train_shuffle = False
         pos_weight = 1.0
     else:
-        train_ds = BEATsWhaleDataset(data_dir=data_dir, split="train")
+        train_ds = BEATsWhaleDataset(data_dir=data_dir, split="train", sr=sample_rate)
         train_shuffle = True
         pos_weight = train_ds.pos_weight
 
-    val_ds = BEATsWhaleDataset(data_dir=data_dir, split="val")
+    val_ds = BEATsWhaleDataset(data_dir=data_dir, split="val", sr=sample_rate)
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
@@ -121,6 +122,7 @@ def train_beats(
     no_wandb: bool = False,
     workers: int = 4,
     balanced_negative: bool = False,
+    sample_rate: int = 16000,
 ) -> None:
     """Full training loop for BEATsClassifier.
 
@@ -144,7 +146,7 @@ def train_beats(
             ]
         )
 
-    train_loader, val_loader, pos_weight = build_beats_dataloaders(data_dir, batch_size, workers, balanced_negative=balanced_negative)
+    train_loader, val_loader, pos_weight = build_beats_dataloaders(data_dir, batch_size, workers, balanced_negative=balanced_negative, sample_rate=sample_rate)
     criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight).to(device))
 
     wandb_run = None
@@ -404,6 +406,11 @@ if __name__ == "__main__":
         default=None,
         help="Use balanced sampling with re-randomized negatives each epoch",
     )
+    parser.add_argument(
+        "--sample-rate",
+        default=None,
+        help="Desired sample rate",
+    )
     args = parser.parse_args()
 
     defaults = {
@@ -418,6 +425,7 @@ if __name__ == "__main__":
         "wandb": True,
         "workers": 4,
         "balanced_negative": False,
+        "sample_rate": 16000,
     }
 
     config_dict = {}
@@ -443,6 +451,7 @@ if __name__ == "__main__":
     wandb_enabled = pick(args.wandb, "wandb")
     workers = pick(args.workers, "workers")
     balanced_negative = pick(args.balanced_negative, "balanced_negative")
+    sample_rate = pick(args.sample_rate, "sample_rate")
 
     if args.overfit:
         success = overfit_test(checkpoint_path, data_dir)
@@ -460,4 +469,5 @@ if __name__ == "__main__":
             no_wandb=not wandb_enabled,
             workers=workers,
             balanced_negative=balanced_negative,
+            sample_rate=sample_rate
         )

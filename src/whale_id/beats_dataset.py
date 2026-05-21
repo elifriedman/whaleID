@@ -34,6 +34,7 @@ class BEATsWhaleDataset(Dataset):
         data_dir: Optional[Path | str] = None,
         split: Optional[str] = None,
         files: Optional[Sequence[Path]] = None,
+        sr: Optional[int] = 16000
     ):
         if files is not None:
             self.audio_files = [Path(f) for f in files]
@@ -52,6 +53,7 @@ class BEATsWhaleDataset(Dataset):
         labeled = [l for l in self.labels if l is not None]
         self.n_positive = sum(1 for l in labeled if l == 1)
         self.n_negative = sum(1 for l in labeled if l == 0)
+        self.sample_rate = sr
 
     def __len__(self) -> int:
         return len(self.audio_files)
@@ -66,10 +68,11 @@ class BEATsWhaleDataset(Dataset):
             audio = audio[:, 0]
 
         # Resample to 16kHz
-        if sr != TARGET_SR:
-            audio = librosa.resample(audio, orig_sr=sr, target_sr=TARGET_SR)
+        if sr != self.sample_rate:
+            audio = librosa.resample(audio, orig_sr=sr, target_sr=self.sample_rate)
 
         # Pad or truncate to exactly TARGET_SAMPLES
+        TARGET_SAMPLES = 32000 if self.sample_rate = 16000 else sr
         if len(audio) < TARGET_SAMPLES:
             audio = np.pad(audio, (0, TARGET_SAMPLES - len(audio)))
         else:
@@ -111,9 +114,10 @@ class BalancedBEATsWhaleDataset(BEATsWhaleDataset):
         data_dir: Optional[Path | str] = None,
         split: Optional[str] = None,
         files: Optional[Sequence[Path]] = None,
+        sr: int = 16000,
         seed: int = 42,
     ):
-        super().__init__(data_dir=data_dir, split=split, files=files)
+        super().__init__(data_dir=data_dir, split=split, files=files, sr=sr)
         self.seed = seed
         self.positive_idx = [i for i, label in enumerate(self.labels) if label == 1]
         self.negative_idx = [i for i, label in enumerate(self.labels) if label == 0]
