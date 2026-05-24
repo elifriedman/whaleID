@@ -18,6 +18,26 @@ from .beats_dataset import BEATsWhaleDataset, BalancedBEATsWhaleDataset
 from .train import get_git_hash
 
 
+class AttentionPoolHead(nn.Module):
+    """Attention pooling over time + 2-layer MLP with dropout."""
+
+    def __init__(self, emb_dim: int, dropout: float = 0.2):
+        super().__init__()
+        self.attn = nn.Linear(emb_dim, 1)
+        self.mlp = nn.Sequential(
+            nn.Linear(emb_dim, emb_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(emb_dim, 1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, T, D] -> logits: [B, 1]
+        weights = self.attn(x).softmax(dim=1)
+        pooled = (x * weights).sum(dim=1)
+        return self.mlp(pooled)
+
+
 class BEATsClassifier(nn.Module):
     """BEATs backbone + binary classification head.
 
@@ -26,13 +46,15 @@ class BEATsClassifier(nn.Module):
             File format: {'cfg': dict, 'model': state_dict}
         freeze_backbone: If True, backbone weights are frozen
             (requires_grad=False). Head is always trainable.
+        attention_head: If True, use attention pooling over time + 2-layer
+            MLP with dropout 0.2 instead of mean pooling + single linear.
 
     Forward:
         Input:  waveform [B, 32000], float32, 16kHz
         Output: logits [B, 1] (NOT probabilities; use sigmoid for inference)
     """
 
-    def __init__(self, checkpoint_path: str | Path, freeze_backbone: bool = False):
+    def __init__(self, checkpoint_path: str | Path, freeze_backbone: bool = False, attention_head: bool = False):
         super().__init__()
         checkpoint_path = Path(checkpoint_path)
         ckpt = torch.load(checkpoint_path, weights_only=False, map_location="cpu")
@@ -47,7 +69,11 @@ class BEATsClassifier(nn.Module):
                 p.requires_grad_(False)
 
         self.freeze_backbone = freeze_backbone
-        self.head = nn.Linear(cfg.encoder_embed_dim, 1)
+        self.attention_head = attention_head
+        if attention_head:
+            self.head = AttentionPoolHead(cfg.encoder_embed_dim)
+        else:
+            self.head = nn.Linear(cfg.encoder_embed_dim, 1)
 
     def forward(self, waveform: torch.Tensor) -> torch.Tensor:
         """
@@ -62,8 +88,9 @@ class BEATsClassifier(nn.Module):
                 x, _ = self.backbone.extract_features(waveform, padding_mask=None)
         else:
             x, _ = self.backbone.extract_features(waveform, padding_mask=None)
-        pooled = x.mean(dim=1)
-        return self.head(pooled)
+        if self.attention_head:
+            return self.head(x)
+        return self.head(x.mean(dim=1))
 
 
 def build_beats_dataloaders(
@@ -123,6 +150,7 @@ def train_beats(
     workers: int = 4,
     balanced_negative: bool = False,
     sample_rate: int = 16000,
+    attention_head: bool = False,
 ) -> None:
     """Full training loop for BEATsClassifier.
 
@@ -134,7 +162,7 @@ def train_beats(
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    model = BEATsClassifier(checkpoint_path, freeze_backbone=freeze_backbone).to(device)
+    model = BEATsClassifier(checkpoint_path, freeze_backbone=freeze_backbone, attention_head=attention_head).to(device)
 
     if freeze_backbone:
         optimizer = Adam(model.head.parameters(), lr=lr_head)
@@ -166,6 +194,7 @@ def train_beats(
                     "lr_backbone": lr_backbone,
                     "pos_weight": pos_weight,
                     "balanced_negative": balanced_negative,
+                    "attention_head": attention_head,
                     "git_hash": get_git_hash(),
                     "device": str(device),
                 },
@@ -412,6 +441,12 @@ if __name__ == "__main__":
         type=int,
         help="Desired sample rate",
     )
+    parser.add_argument(
+        "--attention-head",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use attention pooling + 2-layer MLP head (dropout 0.2) instead of mean pooling + linear",
+    )
     args = parser.parse_args()
 
     defaults = {
@@ -427,6 +462,7 @@ if __name__ == "__main__":
         "workers": 4,
         "balanced_negative": False,
         "sample_rate": 16000,
+        "attention_head": False,
     }
 
     config_dict = {}
@@ -453,6 +489,7 @@ if __name__ == "__main__":
     workers = pick(args.workers, "workers")
     balanced_negative = pick(args.balanced_negative, "balanced_negative")
     sample_rate = pick(args.sample_rate, "sample_rate")
+    attention_head = pick(args.attention_head, "attention_head")
 
     if args.overfit:
         success = overfit_test(checkpoint_path, data_dir)
@@ -470,5 +507,6 @@ if __name__ == "__main__":
             no_wandb=not wandb_enabled,
             workers=workers,
             balanced_negative=balanced_negative,
-            sample_rate=sample_rate
+            sample_rate=sample_rate,
+            attention_head=attention_head,
         )
