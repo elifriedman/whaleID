@@ -303,7 +303,7 @@ def collate_spectrograms(batch):
             spec = torch.nn.functional.pad(spec, (0, pad_amount))
         padded_specs.append(spec)
 
-    label_list = [l if isinstance(l, torch.Tensor) else torch.tensor(l) for l in labels]
+    label_list = [l.float() if isinstance(l, torch.Tensor) else torch.tensor(float(l), dtype=torch.float32) for l in labels]
     return torch.stack(padded_specs), torch.stack(label_list)
 
 
