@@ -11,13 +11,30 @@ from torch.optim import Adam
 from torch.utils.data import DataLoader, Dataset
 from torchvision.models import resnet18
 from tqdm import tqdm
+import subprocess
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from beats.BEATs import ALL_AUGMENTATIONS, BEATs, BEATsConfig
 
 from .beats_dataset import BEATsWhaleDataset, BalancedBEATsWhaleDataset
 from .preprocess import SpectrogramConfig, load_audio, compute_spectrogram, parse_label, cache_path
-from .train import get_git_hash
+
+def get_git_hash() -> str:
+    """Get short git hash of current commit.
+
+    Returns:
+        Short git hash, or "unknown" if not in a git repo
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout.strip()
+    except Exception:
+        return "unknown"
 
 
 def parse_augmentations(aug_arg) -> list[str]:
