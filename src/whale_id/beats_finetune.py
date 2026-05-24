@@ -274,7 +274,7 @@ def train_beats(
         if pr_auc > best_auc:
             best_auc = pr_auc
             ckpt_dir = Path(checkpoint_dir)
-            checkpoint_name = f"beats_epoch_{epoch:03d}.pt"
+            checkpoint_name = f"epoch-{epoch:03d}_PRAuC-{pr_auc:.03f}.pt"
             if wandb_run:
                 checkpoint_name = f"{wandb_run.name}_{checkpoint_name}.pt"
             ckpt_dir.mkdir(parents=True, exist_ok=True)
