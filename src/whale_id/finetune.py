@@ -229,6 +229,7 @@ class SpectrogramWhaleDataset(Dataset):
         spec = self._load_or_compute_spectrogram(audio_path)
         spec_tensor = torch.from_numpy(spec).float()
         spec_tensor = spec_tensor.unsqueeze(0)
+        spec_tensor = spec_tensor.repeat(3, 1, 1)
 
         return spec_tensor, label
 
