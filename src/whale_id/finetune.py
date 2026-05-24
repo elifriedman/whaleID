@@ -233,12 +233,50 @@ class SpectrogramWhaleDataset(Dataset):
         return spec
 
 
+class BalancedSpectrogramWhaleDataset(SpectrogramWhaleDataset):
+    """Spectrogram dataset with balanced negative sampling.
+
+    Re-samples negative examples each epoch to balance class distribution.
+    """
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        split: str = "train",
+        spectrogram_config: SpectrogramConfig | None = None,
+        cache_dir: str | Path | None = None,
+    ):
+        super().__init__(data_dir, split, spectrogram_config, cache_dir)
+        self._split_by_label()
+
+    def _split_by_label(self):
+        """Separate files by label."""
+        self.pos_files = []
+        self.neg_files = []
+        for audio_path in self.audio_files:
+            label = parse_label(audio_path)
+            if label == 1:
+                self.pos_files.append(audio_path)
+            elif label == 0:
+                self.neg_files.append(audio_path)
+
+    def resample_negatives(self, epoch: int):
+        """Re-sample negative examples to balance positive examples.
+
+        Uses numpy's random seed based on epoch for determinism within epoch.
+        """
+        rng = np.random.RandomState(epoch)
+        sampled_neg = rng.choice(self.neg_files, size=len(self.pos_files), replace=True)
+        self.audio_files = self.pos_files + list(sampled_neg)
+
+
 def build_cnn_dataloaders(
     data_dir: str | Path,
     batch_size: int,
     workers: int,
     spectrogram_config: SpectrogramConfig | None = None,
     cache_dir: str | Path | None = None,
+    balanced_negative: bool = False,
 ) -> tuple[DataLoader, DataLoader, float]:
     """Build DataLoaders for CNN training on spectrograms.
 
@@ -248,16 +286,33 @@ def build_cnn_dataloaders(
         workers: Number of data loading workers
         spectrogram_config: SpectrogramConfig for spectrogram generation
         cache_dir: Optional directory to cache computed spectrograms
+        balanced_negative: If True, use balanced sampling with re-randomized
+            negatives each epoch (shuffle=False, uses dataset's resample_negatives)
 
     Returns:
         Tuple of (train_loader, val_loader, pos_weight)
     """
-    train_ds = SpectrogramWhaleDataset(
-        data_dir=data_dir,
-        split="train",
-        spectrogram_config=spectrogram_config,
-        cache_dir=cache_dir,
-    )
+    if balanced_negative:
+        train_ds = BalancedSpectrogramWhaleDataset(
+            data_dir=data_dir,
+            split="train",
+            spectrogram_config=spectrogram_config,
+            cache_dir=cache_dir,
+        )
+        train_shuffle = False
+        pos_weight = 1.0
+    else:
+        train_ds = SpectrogramWhaleDataset(
+            data_dir=data_dir,
+            split="train",
+            spectrogram_config=spectrogram_config,
+            cache_dir=cache_dir,
+        )
+        train_shuffle = True
+        pos_count = sum(1 for _, label in train_ds if label == 1)
+        neg_count = sum(1 for _, label in train_ds if label == 0)
+        pos_weight = neg_count / max(pos_count, 1)
+
     val_ds = SpectrogramWhaleDataset(
         data_dir=data_dir,
         split="val",
@@ -265,14 +320,10 @@ def build_cnn_dataloaders(
         cache_dir=cache_dir,
     )
 
-    pos_count = sum(1 for _, label in train_ds if label == 1)
-    neg_count = sum(1 for _, label in train_ds if label == 0)
-    pos_weight = neg_count / max(pos_count, 1)
-
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=train_shuffle,
         num_workers=workers,
         pin_memory=True,
     )
@@ -598,6 +649,7 @@ def train_cnn(
     workers: int = 4,
     spectrogram_config: SpectrogramConfig | None = None,
     cache_dir: str | Path | None = None,
+    balanced_negative: bool = False,
 ) -> float:
     """Full training loop for CNN (ResNet18) on spectrograms.
 
@@ -612,6 +664,8 @@ def train_cnn(
         workers: Number of data loading workers
         spectrogram_config: Configuration for spectrogram generation
         cache_dir: Optional directory to cache computed spectrograms
+        balanced_negative: If True, use balanced sampling with re-randomized
+            negatives each epoch (shuffle=False, uses dataset's resample_negatives)
 
     Returns:
         Best PR AUC achieved during training
@@ -634,6 +688,7 @@ def train_cnn(
         workers,
         spectrogram_config=spectrogram_config,
         cache_dir=cache_dir,
+        balanced_negative=balanced_negative,
     )
     criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight).to(device))
 
@@ -651,6 +706,7 @@ def train_cnn(
                     "batch_size": batch_size,
                     "lr": lr,
                     "pos_weight": pos_weight,
+                    "balanced_negative": balanced_negative,
                     "spectrogram_type": spectrogram_config.type,
                     "sample_rate": spectrogram_config.sample_rate,
                     "n_mels": spectrogram_config.n_mels,
@@ -660,6 +716,11 @@ def train_cnn(
             )
         except ImportError:
             pass
+
+    def pre_epoch_cnn(epoch):
+        """Resample negatives for balanced sampling."""
+        if balanced_negative:
+            train_loader.dataset.resample_negatives(epoch)
 
     return train_generic(
         model,
@@ -671,6 +732,7 @@ def train_cnn(
         checkpoint_dir=checkpoint_dir,
         wandb_run=wandb_run,
         metric_key="val_pr_auc",
+        pre_epoch_fn=pre_epoch_cnn,
     )
 
 
@@ -826,7 +888,7 @@ if __name__ == "__main__":
         "--balanced-negative",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Use balanced sampling with re-randomized negatives each epoch (BEATs only)",
+        help="Use balanced sampling with re-randomized negatives each epoch",
     )
     parser.add_argument(
         "--sample-rate",
@@ -916,9 +978,11 @@ if __name__ == "__main__":
         defaults = {
             "lr": 1e-3,
             "checkpoint_dir": "checkpoints/cnn",
+            "balanced_negative": False,
         }
         lr = pick(args.lr, "lr", defaults["lr"])
         checkpoint_dir = pick(args.checkpoint_dir, "checkpoint_dir", defaults["checkpoint_dir"])
+        balanced_negative = pick(args.balanced_negative, "balanced_negative", defaults["balanced_negative"])
         cache_dir = args.cache_dir or config_dict.get("cache_dir")
 
         spec_config = SpectrogramConfig()
@@ -939,4 +1003,5 @@ if __name__ == "__main__":
             workers=workers,
             spectrogram_config=spec_config,
             cache_dir=cache_dir,
+            balanced_negative=balanced_negative,
         )
