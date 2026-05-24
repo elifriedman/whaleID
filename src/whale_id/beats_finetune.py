@@ -12,10 +12,38 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from beats.BEATs import BEATs, BEATsConfig
+from beats.BEATs import ALL_AUGMENTATIONS, BEATs, BEATsConfig
 
 from .beats_dataset import BEATsWhaleDataset, BalancedBEATsWhaleDataset
 from .train import get_git_hash
+
+
+def parse_augmentations(aug_arg) -> list[str]:
+    """Resolve --augmentations CLI/config value into a concrete list.
+
+    Accepts None / "" / "none" -> [], "all" -> all augmentations,
+    a comma-separated string, or a list (from YAML). "all" as a list
+    element also expands to every augmentation.
+    """
+    if aug_arg is None:
+        return []
+    if isinstance(aug_arg, str):
+        s = aug_arg.strip().lower()
+        if s in ("", "none"):
+            return []
+        if s == "all":
+            return list(ALL_AUGMENTATIONS)
+        items = [a.strip() for a in aug_arg.split(",") if a.strip()]
+    else:
+        items = list(aug_arg)
+    if any(str(x).lower() == "all" for x in items):
+        return list(ALL_AUGMENTATIONS)
+    for a in items:
+        if a not in ALL_AUGMENTATIONS:
+            raise ValueError(
+                f"Unknown augmentation: {a!r}. Valid: {list(ALL_AUGMENTATIONS)} or 'all'"
+            )
+    return items
 
 
 class AttentionPoolHead(nn.Module):
@@ -75,19 +103,36 @@ class BEATsClassifier(nn.Module):
         else:
             self.head = nn.Linear(cfg.encoder_embed_dim, 1)
 
-    def forward(self, waveform: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        waveform: torch.Tensor,
+        augmentations: list[str] | None = None,
+        mixup_noise: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
         Args:
             waveform: [B, 32000] float32 tensor at 16kHz
+            augmentations: optional list of augmentations forwarded to BEATs.preprocess
+            mixup_noise: [B, 32000] background noise for the "mixup" augmentation
         Returns:
             logits: [B, 1]
         """
         if self.freeze_backbone:
             self.backbone.eval()
             with torch.no_grad():
-                x, _ = self.backbone.extract_features(waveform, padding_mask=None)
+                x, _ = self.backbone.extract_features(
+                    waveform,
+                    padding_mask=None,
+                    augmentations=augmentations,
+                    mixup_noise=mixup_noise,
+                )
         else:
-            x, _ = self.backbone.extract_features(waveform, padding_mask=None)
+            x, _ = self.backbone.extract_features(
+                waveform,
+                padding_mask=None,
+                augmentations=augmentations,
+                mixup_noise=mixup_noise,
+            )
         if self.attention_head:
             return self.head(x)
         return self.head(x.mean(dim=1))
@@ -151,6 +196,7 @@ def train_beats(
     balanced_negative: bool = False,
     sample_rate: int = 16000,
     attention_head: bool = False,
+    augmentations: list[str] | None = None,
 ) -> None:
     """Full training loop for BEATsClassifier.
 
@@ -161,6 +207,8 @@ def train_beats(
     Saves checkpoints when val AUC improves.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    augmentations = list(augmentations) if augmentations else []
 
     model = BEATsClassifier(checkpoint_path, freeze_backbone=freeze_backbone, attention_head=attention_head).to(device)
 
@@ -195,6 +243,8 @@ def train_beats(
                     "pos_weight": pos_weight,
                     "balanced_negative": balanced_negative,
                     "attention_head": attention_head,
+                    "augmentations": list(augmentations),
+                    **{f"aug_{name}": (name in augmentations) for name in ALL_AUGMENTATIONS},
                     "git_hash": get_git_hash(),
                     "device": str(device),
                 },
@@ -212,8 +262,20 @@ def train_beats(
         total_loss, total_n = 0.0, 0
         for waveforms, ys in (pbar := tqdm(train_loader, desc="training steps")):
             waveforms, ys = waveforms.to(device), ys.to(device)
+
+            mixup_noise = None
+            if "mixup" in augmentations:
+                pos_mask = ys == 1
+                neg_mask = ys == 0
+                if pos_mask.any() and neg_mask.any():
+                    neg_waveforms = waveforms[neg_mask]
+                    n_pos = int(pos_mask.sum().item())
+                    choice = torch.randint(0, neg_waveforms.shape[0], (n_pos,), device=device)
+                    mixup_noise = torch.zeros_like(waveforms)
+                    mixup_noise[pos_mask] = neg_waveforms[choice]
+
             optimizer.zero_grad()
-            logits = model(waveforms).squeeze(1)
+            logits = model(waveforms, augmentations=augmentations, mixup_noise=mixup_noise).squeeze(1)
             loss = criterion(logits, ys)
             loss.backward()
             optimizer.step()
@@ -228,7 +290,7 @@ def train_beats(
         with torch.no_grad():
             for waveforms, ys in tqdm(val_loader, desc="val steps"):
                 waveforms = waveforms.to(device)
-                logits = model(waveforms).squeeze(1)
+                logits = model(waveforms, augmentations=None, mixup_noise=None).squeeze(1)
                 all_logits.append(logits.cpu().numpy())
                 all_labels.append(ys.numpy())
         logits_np = np.concatenate(all_logits)
@@ -447,6 +509,15 @@ if __name__ == "__main__":
         default=None,
         help="Use attention pooling + 2-layer MLP head (dropout 0.2) instead of mean pooling + linear",
     )
+    parser.add_argument(
+        "--augmentations",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated list of augmentations to enable, or 'all' / 'none'. "
+            f"Available: {', '.join(ALL_AUGMENTATIONS)}."
+        ),
+    )
     args = parser.parse_args()
 
     defaults = {
@@ -463,6 +534,7 @@ if __name__ == "__main__":
         "balanced_negative": False,
         "sample_rate": 16000,
         "attention_head": False,
+        "augmentations": None,
     }
 
     config_dict = {}
@@ -490,6 +562,7 @@ if __name__ == "__main__":
     balanced_negative = pick(args.balanced_negative, "balanced_negative")
     sample_rate = pick(args.sample_rate, "sample_rate")
     attention_head = pick(args.attention_head, "attention_head")
+    augmentations = parse_augmentations(pick(args.augmentations, "augmentations"))
 
     if args.overfit:
         success = overfit_test(checkpoint_path, data_dir)
@@ -509,4 +582,5 @@ if __name__ == "__main__":
             balanced_negative=balanced_negative,
             sample_rate=sample_rate,
             attention_head=attention_head,
+            augmentations=augmentations,
         )

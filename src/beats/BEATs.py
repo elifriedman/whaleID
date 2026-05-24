@@ -8,10 +8,14 @@
 # --------------------------------------------------------
 
 
+import math
+
 import torch
 import torch.nn as nn
 from torch.nn import LayerNorm
+import torch.nn.functional as F
 import torchaudio.compliance.kaldi as ta_kaldi
+import torchaudio.functional as taF
 
 from .backbone import (
     TransformerEncoder,
@@ -21,6 +25,92 @@ import logging
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+
+ALL_AUGMENTATIONS = ("time_shift", "mixup", "spec_augment", "pitch_shift")
+
+
+def _time_shift(source: torch.Tensor, max_shift_samples: int = 3200) -> torch.Tensor:
+    """Random time shift per sample in [-max_shift_samples, +max_shift_samples] with zero padding.
+
+    At 16 kHz, 3200 samples = 200 ms.
+    """
+    B, T = source.shape
+    shifts = torch.randint(-max_shift_samples, max_shift_samples + 1, (B,))
+    out = torch.zeros_like(source)
+    for i in range(B):
+        s = int(shifts[i].item())
+        if s > 0:
+            out[i, s:] = source[i, : T - s]
+        elif s < 0:
+            out[i, : T + s] = source[i, -s:]
+        else:
+            out[i] = source[i]
+    return out
+
+
+def _pitch_shift(source: torch.Tensor, sample_rate: int = 16000, max_pct: float = 0.10) -> torch.Tensor:
+    """Random pitch shift per sample by up to ±max_pct (10%) in frequency.
+
+    10% frequency change = 12 * log2(1.10) ≈ 1.65 semitones.
+    """
+    max_steps = 12.0 * math.log2(1.0 + max_pct)
+    B, T = source.shape
+    out = torch.empty_like(source)
+    for i in range(B):
+        n_steps = float(torch.empty(1).uniform_(-max_steps, max_steps).item())
+        shifted = taF.pitch_shift(source[i : i + 1], sample_rate, n_steps).squeeze(0)
+        if shifted.shape[-1] < T:
+            shifted = F.pad(shifted, (0, T - shifted.shape[-1]))
+        elif shifted.shape[-1] > T:
+            shifted = shifted[..., :T]
+        out[i] = shifted
+    return out
+
+
+def _mixup(
+    source: torch.Tensor,
+    noise: torch.Tensor,
+    min_snr_db: float = -5.0,
+    max_snr_db: float = 10.0,
+) -> torch.Tensor:
+    """Mix source with noise at a random SNR in [min_snr_db, max_snr_db] dB per sample.
+
+    Samples whose corresponding noise row is all-zero are returned unchanged
+    (caller can mask out samples that should not be mixed).
+    """
+    B = source.shape[0]
+    snr_db = torch.empty(B, device=source.device).uniform_(min_snr_db, max_snr_db)
+    src_power = (source ** 2).mean(dim=1) + 1e-10
+    noise_power = (noise ** 2).mean(dim=1) + 1e-10
+    snr_linear = 10.0 ** (snr_db / 10.0)
+    scale = torch.sqrt(src_power / (noise_power * snr_linear))
+    has_noise = (noise.abs().sum(dim=1) > 0).to(scale.dtype)
+    scale = scale * has_noise
+    return source + noise * scale.unsqueeze(-1)
+
+
+def _spec_augment(
+    fbank: torch.Tensor,
+    max_freq_mask: int = 20,
+    max_time_mask: int = 40,
+    num_freq_masks: int = 2,
+    num_time_masks: int = 2,
+) -> torch.Tensor:
+    """SpecAugment frequency and time masking on fbank of shape [B, T, F_mel]."""
+    B, T, F_mel = fbank.shape
+    for i in range(B):
+        for _ in range(num_freq_masks):
+            f = int(torch.randint(0, max_freq_mask + 1, (1,)).item())
+            if f > 0 and F_mel - f > 0:
+                f0 = int(torch.randint(0, F_mel - f, (1,)).item())
+                fbank[i, :, f0 : f0 + f] = 0
+        for _ in range(num_time_masks):
+            t = int(torch.randint(0, max_time_mask + 1, (1,)).item())
+            if t > 0 and T - t > 0:
+                t0 = int(torch.randint(0, T - t, (1,)).item())
+                fbank[i, t0 : t0 + t, :] = 0
+    return fbank
 
 
 class BEATsConfig:
@@ -120,7 +210,26 @@ class BEATs(nn.Module):
             source: torch.Tensor,
             fbank_mean: float = 15.41663,
             fbank_std: float = 6.55582,
+            augmentations: Optional[list] = None,
+            mixup_noise: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """Compute fbank features, optionally applying augmentations.
+
+        Args:
+            augmentations: list with any of "time_shift", "mixup",
+                "spec_augment", "pitch_shift". None or [] disables all.
+            mixup_noise: [B, T] background to mix into source for the "mixup"
+                augmentation. Rows that are all-zero are skipped.
+        """
+        augs = augmentations or []
+
+        if "time_shift" in augs:
+            source = _time_shift(source)
+        if "pitch_shift" in augs:
+            source = _pitch_shift(source, sample_rate=16000)
+        if "mixup" in augs and mixup_noise is not None:
+            source = _mixup(source, mixup_noise)
+
         fbanks = []
         for waveform in source:
             waveform = waveform.unsqueeze(0) * 2 ** 15
@@ -128,6 +237,10 @@ class BEATs(nn.Module):
             fbanks.append(fbank)
         fbank = torch.stack(fbanks, dim=0)
         fbank = (fbank - fbank_mean) / (2 * fbank_std)
+
+        if "spec_augment" in augs:
+            fbank = _spec_augment(fbank)
+
         return fbank
 
     def extract_features(
@@ -136,8 +249,16 @@ class BEATs(nn.Module):
             padding_mask: Optional[torch.Tensor] = None,
             fbank_mean: float = 15.41663,
             fbank_std: float = 6.55582,
+            augmentations: Optional[list] = None,
+            mixup_noise: Optional[torch.Tensor] = None,
     ):
-        fbank = self.preprocess(source, fbank_mean=fbank_mean, fbank_std=fbank_std)
+        fbank = self.preprocess(
+            source,
+            fbank_mean=fbank_mean,
+            fbank_std=fbank_std,
+            augmentations=augmentations,
+            mixup_noise=mixup_noise,
+        )
 
         if padding_mask is not None:
             padding_mask = self.forward_padding_mask(fbank, padding_mask)
