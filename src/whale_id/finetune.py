@@ -287,6 +287,25 @@ class BalancedSpectrogramWhaleDataset(SpectrogramWhaleDataset):
         self.audio_files = self.pos_files + list(sampled_neg)
 
 
+def collate_spectrograms(batch):
+    """Collate function for variable-length spectrograms.
+
+    Pads all spectrograms to the max time dimension in the batch.
+    """
+    specs, labels = zip(*batch)
+    max_time = max(s.shape[-1] for s in specs)
+
+    padded_specs = []
+    for spec in specs:
+        if spec.shape[-1] < max_time:
+            pad_amount = max_time - spec.shape[-1]
+            spec = torch.nn.functional.pad(spec, (0, pad_amount))
+        padded_specs.append(spec)
+
+    label_list = [l if isinstance(l, torch.Tensor) else torch.tensor(l) for l in labels]
+    return torch.stack(padded_specs), torch.stack(label_list)
+
+
 def build_cnn_dataloaders(
     data_dir: str | Path,
     batch_size: int,
@@ -343,6 +362,7 @@ def build_cnn_dataloaders(
         shuffle=train_shuffle,
         num_workers=workers,
         pin_memory=True,
+        collate_fn=collate_spectrograms,
     )
     val_loader = DataLoader(
         val_ds,
@@ -350,6 +370,7 @@ def build_cnn_dataloaders(
         shuffle=False,
         num_workers=workers,
         pin_memory=True,
+        collate_fn=collate_spectrograms,
     )
     return train_loader, val_loader, pos_weight
 
