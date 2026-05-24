@@ -67,16 +67,16 @@ class BEATsWhaleDataset(Dataset):
         if audio.ndim > 1:
             audio = audio[:, 0]
 
-        # Resample to 16kHz
+        # Resample to target sample rate
         if sr != self.sample_rate:
             audio = librosa.resample(audio, orig_sr=sr, target_sr=self.sample_rate)
 
-        # Pad or truncate to exactly TARGET_SAMPLES
-        TARGET_SAMPLES = 32000 if self.sample_rate == 16000 else int(sr)
-        if len(audio) < TARGET_SAMPLES:
-            audio = np.pad(audio, (0, TARGET_SAMPLES - len(audio)))
+        # Pad or truncate to exactly 2 seconds at target sample rate
+        target_samples = int(2.0 * self.sample_rate)
+        if len(audio) < target_samples:
+            audio = np.pad(audio, (0, target_samples - len(audio)))
         else:
-            audio = audio[:TARGET_SAMPLES]
+            audio = audio[:target_samples]
 
         waveform = torch.from_numpy(audio)  # [32000], float32
 
